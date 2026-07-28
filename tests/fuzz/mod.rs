@@ -1,4 +1,5 @@
 pub mod cte;
+pub mod damaged_header;
 pub mod expression_index;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 pub mod fts;
