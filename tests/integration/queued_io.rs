@@ -511,6 +511,12 @@ impl File for QueuedFile {
     }
 }
 
+impl Default for QueuedIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,11 +618,5 @@ mod tests {
             "a cleared one-shot fault fired later"
         );
         assert!(io.records().iter().all(|record| !record.injected_error));
-    }
-}
-
-impl Default for QueuedIo {
-    fn default() -> Self {
-        Self::new()
     }
 }
