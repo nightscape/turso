@@ -10,7 +10,7 @@ use turso_core::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueuedIoOpKind {
+pub enum QueuedIoOpKind {
     Pread,
     Pwrite,
     Pwritev,
@@ -23,9 +23,9 @@ pub(crate) enum QueuedIoOpKind {
 /// counter, it does not change when an unrelated operation's requests are
 /// removed from a schedule.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct QueuedIoRequestId {
-    pub(crate) owner: String,
-    pub(crate) ordinal: u32,
+pub struct QueuedIoRequestId {
+    pub owner: String,
+    pub ordinal: u32,
 }
 
 impl std::fmt::Display for QueuedIoRequestId {
@@ -35,28 +35,28 @@ impl std::fmt::Display for QueuedIoRequestId {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct QueuedIoEvent {
-    pub(crate) path: String,
-    pub(crate) kind: QueuedIoOpKind,
-    pub(crate) id: QueuedIoRequestId,
+pub struct QueuedIoEvent {
+    pub path: String,
+    pub kind: QueuedIoOpKind,
+    pub id: QueuedIoRequestId,
     /// Byte offset for reads and writes; the new length for truncate; 0 for sync.
-    pub(crate) offset: u64,
+    pub offset: u64,
     /// Bytes requested by a read or carried by a write; 0 for sync and truncate.
-    pub(crate) len: usize,
+    pub len: usize,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct QueuedIoRecord {
-    pub(crate) event: QueuedIoEvent,
-    pub(crate) injected_error: bool,
+pub struct QueuedIoRecord {
+    pub event: QueuedIoEvent,
+    pub injected_error: bool,
     /// The completion was aborted before the request ran. The underlying action
     /// still runs in that case; see `QueuedIo::cancel`.
-    pub(crate) aborted_before_dispatch: bool,
+    pub aborted_before_dispatch: bool,
     completion: Completion,
 }
 
 impl QueuedIoRecord {
-    pub(crate) fn succeeded(&self) -> bool {
+    pub fn succeeded(&self) -> bool {
         self.completion.succeeded()
     }
 }
@@ -104,17 +104,17 @@ impl QueuedIoState {
     }
 }
 
-pub(crate) struct QueuedIo {
+pub struct QueuedIo {
     inner: Arc<dyn IO>,
     state: Arc<QueuedIoState>,
 }
 
 impl QueuedIo {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::new_with_io(Arc::new(turso_core::MemoryIO::new()))
     }
 
-    pub(crate) fn new_with_io(inner: Arc<dyn IO>) -> Self {
+    pub fn new_with_io(inner: Arc<dyn IO>) -> Self {
         Self {
             inner,
             state: Arc::new(QueuedIoState::new()),
@@ -122,16 +122,16 @@ impl QueuedIo {
     }
 
     #[cfg(not(feature = "checksum"))]
-    pub(crate) fn limit_wal_reads(&self, bytes: usize) {
+    pub fn limit_wal_reads(&self, bytes: usize) {
         assert!(bytes > 0);
         *self.state.wal_read_limit.lock().unwrap() = Some(bytes);
     }
 
-    pub(crate) fn step_one(&self) -> turso_core::Result<Option<QueuedIoEvent>> {
+    pub fn step_one(&self) -> turso_core::Result<Option<QueuedIoEvent>> {
         self.step_at(0, false)
     }
 
-    pub(crate) fn pending_events(&self) -> Vec<QueuedIoEvent> {
+    pub fn pending_events(&self) -> Vec<QueuedIoEvent> {
         self.state
             .pending
             .lock()
@@ -141,21 +141,17 @@ impl QueuedIo {
             .collect()
     }
 
-    pub(crate) fn records(&self) -> Vec<QueuedIoRecord> {
+    pub fn records(&self) -> Vec<QueuedIoRecord> {
         self.state.records.lock().unwrap().clone()
     }
 
-    pub(crate) fn step_at(
-        &self,
-        index: usize,
-        fail: bool,
-    ) -> turso_core::Result<Option<QueuedIoEvent>> {
+    pub fn step_at(&self, index: usize, fail: bool) -> turso_core::Result<Option<QueuedIoEvent>> {
         self.dispatch(index, fail)
     }
 
     /// Runs the queued request with this identity, or returns `None` if no such
     /// request is waiting. Never runs a different request in its place.
-    pub(crate) fn step_request(
+    pub fn step_request(
         &self,
         id: &QueuedIoRequestId,
         fail: bool,
@@ -174,7 +170,7 @@ impl QueuedIo {
     }
 
     /// Runs every queued request, including ones submitted while draining.
-    pub(crate) fn drain_all(&self) -> turso_core::Result<usize> {
+    pub fn drain_all(&self) -> turso_core::Result<usize> {
         let mut count = 0;
         loop {
             if self.dispatch(0, false)?.is_some() {
@@ -193,7 +189,7 @@ impl QueuedIo {
 
     /// Whether a dispatched request is still waiting for the wrapped backend
     /// to deliver its completion.
-    pub(crate) fn has_underlying_completions(&self) -> bool {
+    pub fn has_underlying_completions(&self) -> bool {
         let mut pending = self.state.underlying_pending.lock().unwrap();
         pending.retain(|completion| !completion.finished());
         !pending.is_empty()
@@ -201,7 +197,7 @@ impl QueuedIo {
 
     /// Gives the wrapped backend one chance to deliver completions without
     /// dispatching another queued request.
-    pub(crate) fn step_underlying(&self) -> turso_core::Result<()> {
+    pub fn step_underlying(&self) -> turso_core::Result<()> {
         self.inner.step()?;
         let mut pending = self.state.underlying_pending.lock().unwrap();
         pending.retain(|completion| !completion.finished());
@@ -210,7 +206,7 @@ impl QueuedIo {
 
     /// Sets the owner recorded for requests submitted from now on and returns
     /// the previous owner.
-    pub(crate) fn set_owner(&self, owner: impl Into<String>) -> String {
+    pub fn set_owner(&self, owner: impl Into<String>) -> String {
         std::mem::replace(&mut *self.state.owner.lock().unwrap(), owner.into())
     }
 
@@ -253,7 +249,7 @@ impl QueuedIo {
     /// REINDEX rollback tests use this to fail the destructive refill path at a
     /// deterministic write boundary while still exercising the normal queued I/O
     /// completion machinery.
-    pub(crate) fn fault_after(
+    pub fn fault_after(
         &self,
         path_suffix: impl Into<String>,
         kind: QueuedIoOpKind,
@@ -269,12 +265,12 @@ impl QueuedIo {
 
     /// Makes the next submitted request of this kind, on any file, fail with an
     /// injected error when it runs. Only one request fails.
-    pub(crate) fn fail_next_request(&self, kind: QueuedIoOpKind) {
+    pub fn fail_next_request(&self, kind: QueuedIoOpKind) {
         *self.state.fail_next.lock().unwrap() = Some(kind);
     }
 
     /// Removes the active queued-I/O fault so cleanup and integrity checks can run normally.
-    pub(crate) fn clear_fault(&self) {
+    pub fn clear_fault(&self) {
         *self.state.fault.lock().unwrap() = None;
         *self.state.fail_next.lock().unwrap() = None;
     }
@@ -616,5 +612,11 @@ mod tests {
             "a cleared one-shot fault fired later"
         );
         assert!(io.records().iter().all(|record| !record.injected_error));
+    }
+}
+
+impl Default for QueuedIo {
+    fn default() -> Self {
+        Self::new()
     }
 }
