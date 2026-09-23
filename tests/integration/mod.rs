@@ -45,6 +45,7 @@ mod reindex;
 mod schema;
 mod security;
 mod statement;
+mod statement_interrupt;
 mod statement_lifecycle;
 mod statement_reset;
 mod stats;

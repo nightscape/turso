@@ -451,6 +451,9 @@ pub(crate) enum CompiledSetting {
     WritesStoredValues,
 }
 
+#[cfg(feature = "test_helper")]
+pub type ConnectionTestHook = Arc<dyn Fn(&Connection) + Send + Sync>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -578,6 +581,10 @@ pub struct Connection {
     failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
     #[cfg(any(test, injected_yields))]
     yield_instance_id_counter: AtomicU64,
+    /// Runs inside `start_root_statement`, right after the new statement is
+    /// counted, so a test can act from within that window.
+    #[cfg(feature = "test_helper")]
+    after_counting_root_statement: RwLock<Option<ConnectionTestHook>>,
 
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
@@ -894,6 +901,8 @@ impl Connection {
             session_role: role,
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(HashMap::default()),
+            #[cfg(feature = "test_helper")]
+            after_counting_root_statement: RwLock::new(None),
         });
         // Close and drop of the connection lower this count.
         db.n_connections.fetch_add(1, Ordering::SeqCst);
@@ -4890,7 +4899,32 @@ impl Connection {
             ));
         }
         self.n_active_root_statements.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "test_helper")]
+        self.run_after_counting_root_statement();
         Ok(())
+    }
+
+    /// Sets a hook that runs inside `start_root_statement`, right after the
+    /// new statement is counted.
+    #[cfg(feature = "test_helper")]
+    pub fn set_after_counting_root_statement(&self, hook: Option<ConnectionTestHook>) {
+        *self.after_counting_root_statement.write() = hook;
+    }
+
+    /// Sets the interrupt flag with no statement running: the state that
+    /// `interrupt()` leaves when its statement finishes between the check
+    /// and the store.
+    #[cfg(feature = "test_helper")]
+    pub fn set_interrupt_requested(&self) {
+        self.interrupt_requested.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "test_helper")]
+    fn run_after_counting_root_statement(&self) {
+        let hook = self.after_counting_root_statement.read().clone();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     /// `from_statement` is true when the checkpoint runs inside a root
