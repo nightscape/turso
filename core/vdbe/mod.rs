@@ -3416,10 +3416,13 @@ impl Program {
         connection: &Arc<Connection>,
         pager: &Arc<Pager>,
     ) -> Option<ProgramStep> {
-        Some(match self.abort(connection, pager, None, state, true) {
-            Ok(()) => ProgramStep::Interrupt,
-            Err(err) => ProgramStep::Error(err.into()),
-        })
+        let err = state.is_active_write.then_some(LimboError::Interrupt);
+        Some(
+            match self.abort(connection, pager, err.as_ref(), state, true) {
+                Ok(()) => ProgramStep::Interrupt,
+                Err(err) => ProgramStep::Error(err.into()),
+            },
+        )
     }
 
     #[inline(never)]
@@ -4304,6 +4307,22 @@ impl Program {
                         );
                     }
                     self.rollback_current_txn(connection, pager);
+                    connection.set_changes(0);
+                }
+                // Like SQLite, an interrupted write ends the whole transaction,
+                // also when a statement savepoint could undo just this statement.
+                Some(LimboError::Interrupt) if unfinished_writer => {
+                    if inside_explicit_transaction || must_rollback_tx_if_needed {
+                        if let Err(err) = self.rollback_pending_sequence_outer_tx(state, connection)
+                        {
+                            capture_abort_error(
+                                &mut abort_error,
+                                err,
+                                "Failed to rollback saved outer transaction after interrupt",
+                            );
+                        }
+                        connection.rollback_manual_txn_cleanup(pager, true);
+                    }
                     connection.set_changes(0);
                 }
                 // Foreign key constraint errors: ON CONFLICT does NOT apply to FK violations.

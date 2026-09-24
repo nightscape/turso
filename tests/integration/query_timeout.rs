@@ -2,7 +2,6 @@ use crate::common::{limbo_exec_rows, TempDatabase};
 use rusqlite::types::Value;
 use std::time::{Duration, Instant};
 use turso_core::vdbe::StepResult;
-use turso_core::LimboError;
 
 fn run_until_terminal(stmt: &mut turso_core::Statement) -> turso_core::Result<StepResult> {
     loop {
@@ -106,18 +105,10 @@ fn query_timeout_interrupts_trigger_body(tmp_db: TempDatabase) -> anyhow::Result
     drop(stmt);
 
     conn.set_query_timeout(Duration::ZERO);
-    // The trigger body cannot abort, so the UPDATE has no statement
-    // savepoint, as SQLite opens no statement journal for it. Without one,
-    // the interrupted writer cannot be undone alone: COMMIT rolls the whole
-    // transaction back. SQLite rolls it back at the interrupt.
-    let err = conn
-        .execute("COMMIT")
-        .expect_err("COMMIT must reject the interrupted UPDATE");
     assert!(
-        matches!(&err, LimboError::TxError(message) if message.contains("unfinished write statement was abandoned")),
-        "expected unfinished-write TxError, got {err:?}"
+        conn.get_auto_commit(),
+        "the interrupt must end the transaction, as in SQLite"
     );
-    assert!(conn.get_auto_commit(), "the transaction must have ended");
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT id, v FROM outbox ORDER BY id"),
         vec![vec![Value::Integer(1), Value::Integer(0)]],
@@ -127,8 +118,8 @@ fn query_timeout_interrupts_trigger_body(tmp_db: TempDatabase) -> anyhow::Result
 }
 
 /// Like `query_timeout_interrupts_trigger_body`, but the trigger body may
-/// abort, so the UPDATE has a statement savepoint that undoes it alone and
-/// the transaction can commit.
+/// abort, so the UPDATE has a statement savepoint. The interrupt still rolls
+/// the whole transaction back, as in SQLite.
 #[turso_macros::test(mvcc)]
 fn query_timeout_interrupts_trigger_body_with_savepoint(
     tmp_db: TempDatabase,
@@ -150,14 +141,14 @@ fn query_timeout_interrupts_trigger_body_with_savepoint(
     drop(stmt);
 
     conn.set_query_timeout(Duration::ZERO);
-    conn.execute("COMMIT")?;
+    assert!(
+        conn.get_auto_commit(),
+        "the interrupt must end the transaction, as in SQLite"
+    );
     assert_eq!(
         limbo_exec_rows(&conn, "SELECT id, v FROM outbox ORDER BY id"),
-        vec![
-            vec![Value::Integer(1), Value::Integer(0)],
-            vec![Value::Integer(2), Value::Integer(0)],
-        ],
-        "the interrupted UPDATE must change no row, and the INSERT before it must commit"
+        vec![vec![Value::Integer(1), Value::Integer(0)]],
+        "the transaction must be rolled back"
     );
     Ok(())
 }
