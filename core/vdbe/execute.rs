@@ -5502,34 +5502,16 @@ pub fn op_auto_commit(
         insn
     );
 
+    if !matches!(state.commit_state, CommitState::Ready) {
+        return finish_auto_commit(program, state, connection, pager, *rollback);
+    }
+
     // Main DB's MvStore drives the commit/rollback routing.  The attach-time
     // journal-mode compatibility check ensures all attached DBs match, so
     // checking the main DB is sufficient to choose the MVCC vs WAL path.
     let mv_store = connection.mv_store();
     let conn = connection.clone();
     let had_autocommit = conn.auto_commit.load(Ordering::SeqCst); // true, not in tx
-
-    // Drive any multi-step commit/rollback that's already in progress.
-    // This handles main DB commits (Committing), attached DB commits
-    // (CommittingAttached), MVCC commits (CommittingMvcc), and attached
-    // MVCC commits (CommittingAttachedMvcc) that yielded on IO and need re-entry.
-    if !matches!(state.commit_state, CommitState::Ready) {
-        let res = program.commit_txn(
-            connection,
-            pager.clone(),
-            state,
-            mv_store.as_ref(),
-            *rollback,
-        );
-        let res = state.done_or_suspend(res);
-        if matches!(
-            res,
-            Ok(InsnFunctionStepResult::Step | InsnFunctionStepResult::Done)
-        ) {
-            conn.finish_transaction(pager, *rollback)?;
-        }
-        return res;
-    }
 
     if program.is_trigger_subprogram() {
         // Trigger subprograms never commit or rollback.
@@ -5675,19 +5657,29 @@ pub fn op_auto_commit(
     // an IO yield would then fail `valid_transition` with a torn-down
     // transaction.
 
-    let res = match program.commit_txn(
+    finish_auto_commit(program, state, connection, pager, *rollback)
+}
+
+fn finish_auto_commit(
+    program: &Program,
+    state: &mut ProgramState,
+    connection: &Arc<Connection>,
+    pager: &Arc<Pager>,
+    rollback: bool,
+) -> InsnResult {
+    let mv_store = connection.mv_store();
+    if let IOResult::IO(io) = program.commit_txn(
         connection,
         pager.clone(),
         state,
         mv_store.as_ref(),
-        *rollback,
+        rollback,
     )? {
-        IOResult::Done(_) => InsnFunctionStepResult::Done,
-        IOResult::IO(io) => return Ok(state.suspend_on_io(io)),
-    };
-    conn.finish_transaction(pager, *rollback)?;
+        return Ok(state.suspend_on_io(io));
+    }
+    connection.finish_transaction(pager, rollback)?;
 
-    Ok(res)
+    Ok(InsnFunctionStepResult::Done)
 }
 
 pub fn op_savepoint(
