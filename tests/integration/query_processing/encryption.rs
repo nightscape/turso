@@ -279,6 +279,7 @@ fn invalid_encryption_options_are_rejected_before_creating_a_file() -> anyhow::R
                 db_file: None,
                 page_codec: None,
                 open_flags: OpenFlags::default(),
+                scalar_functions: Vec::new(),
             });
         let error = match database.open() {
             Ok(_) => panic!("the SDK kit accepted cipher {cipher:?} with key {hexkey:?}"),

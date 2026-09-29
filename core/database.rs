@@ -22,7 +22,9 @@ use crate::UringIO;
 ))]
 use crate::WindowsIOCP;
 use crate::{
-    alloc, bail_corrupt_error, ext, io, io_error, io_yield_one, mvcc, return_if_io,
+    alloc, bail_corrupt_error, ext,
+    function::{DeterministicScalarFn, RustScalarFunction},
+    io, io_error, io_yield_one, mvcc, return_if_io,
     schema::{self, Schema},
     stats::{refresh_analyze_stats, refresh_analyze_stats_nonblock, RefreshAnalyzeStatsState},
     storage::{
@@ -267,6 +269,7 @@ pub struct OpenOptions {
     /// time and shared by every user of the registered instance; a registry
     /// hit with a different dialect is an error.
     dialect: Arc<dyn Dialect>,
+    scalar_functions: Vec<RustScalarFunction>,
 }
 
 impl OpenOptions {
@@ -285,6 +288,7 @@ impl OpenOptions {
             durable_storage: None,
             allocators: DatabaseAllocators::default(),
             dialect: dialect.clone(),
+            scalar_functions: Vec::new(),
         };
         dialect.register_native_extensions(options)
     }
@@ -343,6 +347,23 @@ impl OpenOptions {
         self
     }
 
+    /// Register `func` as the SQL function `name` on the database before its
+    /// schema loads, so that materialized views that call it load at every
+    /// open. A registry hit must request the same set of functions.
+    pub fn deterministic_scalar_function(
+        mut self,
+        name: &str,
+        arg_count: usize,
+        func: DeterministicScalarFn,
+    ) -> Self {
+        self.scalar_functions.push(RustScalarFunction {
+            name: name.to_ascii_lowercase(),
+            arg_count,
+            func,
+        });
+        self
+    }
+
     /// Checks that the options agree with each other. The open functions of
     /// [`Database`] call it before they open or create the database file.
     fn validate(&self) -> Result<()> {
@@ -360,7 +381,7 @@ impl OpenOptions {
         if let Some(encryption) = &self.encryption {
             Database::validate_encryption_opts(&self.db_opts, encryption)?;
         }
-        Ok(())
+        Database::validate_scalar_functions(self)
     }
 }
 
@@ -847,6 +868,7 @@ pub struct Database<
     // Use parking lot RwLock here and not `crate::sync::RwLock` because it relies on `data_ptr` and that is experimental
     // in std.
     pub builtin_syms: parking_lot::RwLock<SymbolTable>,
+    scalar_functions: Vec<RustScalarFunction>,
     /// SQL dialect this database runs under, interpreting `sqlite_schema`
     /// SQL rows. Passed explicitly by every open path, fixed at open time,
     /// and shared by all connections because the parsed [`Schema`] is
@@ -1022,6 +1044,7 @@ impl Database {
             shared_wal_coordination: OnceLock::new(),
             db_file,
             builtin_syms: parking_lot::RwLock::new(syms),
+            scalar_functions: options.scalar_functions.clone(),
             dialect,
             io: io.clone(),
             open_flags: flags,
@@ -1057,7 +1080,25 @@ impl Database {
         db.register_global_builtin_extensions()
             .expect("unable to register global extensions");
         options.native_extensions.register(&db)?;
+        db.register_scalar_functions()?;
         Ok(db)
+    }
+
+    fn register_scalar_functions(&self) -> Result<()> {
+        let mut syms = self.builtin_syms.write();
+        for function in &self.scalar_functions {
+            if syms.functions.contains_key(&function.name) {
+                return Err(LimboError::InvalidArgument(format!(
+                    "scalar function '{}' has the name of a built-in extension function",
+                    function.name
+                )));
+            }
+            Arc::make_mut(&mut syms.functions).insert(
+                function.name.clone(),
+                Arc::new(function.to_external_func()?),
+            );
+        }
+        Ok(())
     }
 
     /// Deprecated convenience shim: prefer [`Database::open`] with
@@ -1158,6 +1199,40 @@ impl Database {
         Ok(flags)
     }
 
+    fn validate_scalar_functions(options: &OpenOptions) -> Result<()> {
+        for (i, function) in options.scalar_functions.iter().enumerate() {
+            if !Self::is_plain_identifier(&function.name) {
+                return Err(LimboError::InvalidArgument(format!(
+                    "scalar function name '{}' is not a plain identifier: it must start with \
+                     an ASCII letter or '_', contain only ASCII letters, digits and '_', and \
+                     not be an SQL keyword",
+                    function.name
+                )));
+            }
+            if options.scalar_functions[..i]
+                .iter()
+                .any(|earlier| earlier.name == function.name)
+            {
+                return Err(LimboError::InvalidArgument(format!(
+                    "scalar function '{}' is registered twice",
+                    function.name
+                )));
+            }
+            if !matches!(
+                options
+                    .dialect
+                    .resolve_function(&function.name, function.arg_count),
+                Ok(None)
+            ) {
+                return Err(LimboError::InvalidArgument(format!(
+                    "scalar function '{}' has the name of a built-in function",
+                    function.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the encryption options of a database that is not open yet: the opt-in first, and
     /// then the cipher and the key. Returns the cipher and the key that it parsed. VACUUM INTO
     /// uses it for its destination, so that both report the same error for the same options.
@@ -1173,6 +1248,15 @@ impl Database {
         // The open parses the cipher and the key only after it has opened the file. Check
         // them here, before the file is created, so that invalid options leave no empty file.
         encryption.parse()
+    }
+
+    fn is_plain_identifier(name: &str) -> bool {
+        let mut chars = name.chars();
+        chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !crate::ast::keyword::is_quotable_keyword(name.as_bytes())
     }
 
     #[cfg(feature = "fs")]
@@ -1274,6 +1358,29 @@ impl Database {
             )));
         }
         Ok(())
+    }
+
+    fn check_registry_scalar_functions(
+        db: &Database,
+        requested: &[RustScalarFunction],
+    ) -> Result<()> {
+        let open = Self::scalar_function_signatures(&db.scalar_functions);
+        let requested = Self::scalar_function_signatures(requested);
+        if open != requested {
+            return Err(LimboError::InvalidArgument(format!(
+                "database is already open with scalar functions {open:?}; requested {requested:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn scalar_function_signatures(functions: &[RustScalarFunction]) -> Vec<String> {
+        let mut signatures: Vec<String> = functions
+            .iter()
+            .map(|function| format!("{}/{}", function.name, function.arg_count))
+            .collect();
+        signatures.sort();
+        signatures
     }
 
     /// Look up a database in the process-wide registry by file identity.
@@ -1427,6 +1534,7 @@ impl Database {
                             .to_string(),
                     ));
                 }
+                Self::check_registry_scalar_functions(&db, &options.scalar_functions)?;
                 return Ok(Some(db));
             }
         }
@@ -1581,6 +1689,7 @@ impl Database {
                             db.validate_page_codec(options.page_codec.as_deref())?;
                             Self::check_registry_dialect(&db, options.dialect.as_ref())?;
                             db.validate_requested_page_size(options.page_size)?;
+                            Self::check_registry_scalar_functions(&db, &options.scalar_functions)?;
                             return Ok(IOResult::Done(db));
                         }
                         // Weak ref expired — treat as absent, fall through to insert Opening.

@@ -167,6 +167,7 @@ impl Client {
             db_file: None,
             page_codec: None,
             open_flags: Default::default(),
+            scalar_functions: Vec::new(),
         };
         let sync_config = TursoDatabaseSyncConfig {
             cipher: None,

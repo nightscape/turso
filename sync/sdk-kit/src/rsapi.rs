@@ -700,6 +700,7 @@ mod tests {
             db_file: None,
             page_codec: None,
             open_flags: OpenFlags::default(),
+            scalar_functions: Vec::new(),
         };
         let sync_config = TursoDatabaseSyncConfig {
             cipher: None,
@@ -849,6 +850,7 @@ mod tests {
                 db_file: None,
                 page_codec: None,
                 open_flags: OpenFlags::default(),
+                scalar_functions: Vec::new(),
             },
             TursoDatabaseSyncConfig {
                 cipher: None,
