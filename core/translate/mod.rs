@@ -349,6 +349,7 @@ pub(crate) fn build_program(
 ///
 /// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
+#[recursive::recursive]
 pub fn translate_inner(
     stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,

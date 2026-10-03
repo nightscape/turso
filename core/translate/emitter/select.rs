@@ -87,6 +87,7 @@ fn emit_program_for_select_with_inputs(
 /// which is not inlined, so that its values are not in this frame while the
 /// subqueries are emitted.
 #[instrument(skip_all, level = Level::DEBUG)]
+#[recursive::recursive]
 pub fn emit_query<'a>(
     program: &mut ProgramBuilder,
     plan: &'a mut SelectPlan,

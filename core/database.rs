@@ -966,6 +966,7 @@ impl Database {
                 CUSTOM_TYPES_REMOVED.to_string(),
             ));
         }
+        crate::stack::configure_stack_growth();
         let wal_path = options
             .wal_path
             .clone()

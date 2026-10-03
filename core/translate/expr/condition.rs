@@ -349,6 +349,7 @@ fn translate_schema_condition_expr(
 }
 
 #[instrument(skip(program, referenced_tables, expr, resolver), level = Level::DEBUG)]
+#[recursive::recursive]
 pub fn translate_condition_expr(
     program: &mut ProgramBuilder,
     referenced_tables: &TableReferences,

@@ -322,6 +322,7 @@ struct CompoundArm<'a> {
 // be the sum of the term counts of the nested compounds. Thus a first loop sets the destinations
 // of the operators from the last to the first, the first term is emitted, and a second loop emits
 // the right term of each operator from the first to the last.
+#[recursive::recursive]
 fn emit_compound_select(
     program: &mut ProgramBuilder,
     left: &mut [(SelectPlan, CompoundOperator)],

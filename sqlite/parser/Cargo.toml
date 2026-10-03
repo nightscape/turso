@@ -21,6 +21,7 @@ codspeed = []
 turso_ast = { workspace = true }
 turso_macros = { workspace = true }
 memchr = "2.7.6"
+recursive = { workspace = true }
 
 [dev-dependencies]
 fallible-iterator = { workspace = true }

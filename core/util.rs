@@ -2046,6 +2046,7 @@ where
 
 /// Walk a SELECT: the tables it reads and all of its expressions, including
 /// subqueries.
+#[recursive::recursive]
 pub fn visit_select<V: AstVisitor>(select: &ast::Select, visitor: &mut V) -> Result<()> {
     if let Some(with) = &select.with {
         visitor.enter_with(with);

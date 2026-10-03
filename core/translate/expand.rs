@@ -285,13 +285,13 @@ impl<'a> CteScope<'a> {
     /// of nested queries.
     #[inline(never)]
     pub(crate) fn new(
-        with: With,
+        mut with: With,
         outer: Option<&'a CteScope<'a>>,
         outer_query_refs: &[OuterQueryReference],
         program: &mut ProgramBuilder,
     ) -> Result<Self> {
         let mut definitions = Vec::with_capacity(with.ctes.len());
-        for cte in with.ctes {
+        for cte in std::mem::take(&mut with.ctes) {
             let name = normalize_ident(program.ident_rules(), cte.tbl_name.as_str());
             if definitions
                 .iter()
@@ -389,6 +389,7 @@ impl RecursiveRefCounter<'_> {
         }
     }
 
+    #[recursive::recursive]
     fn count_select(&self, select: &Select, scope: &mut RecursiveRefScope) -> usize {
         let scope_base = scope.len();
         self.push_nested_ctes(select.with.as_ref(), scope);
@@ -464,6 +465,7 @@ impl RecursiveRefCounter<'_> {
         }
     }
 
+    #[recursive::recursive]
     fn count_from_table(&self, table: &ast::SelectTable, scope: &mut RecursiveRefScope) -> usize {
         match table {
             ast::SelectTable::Table(name, _, _) => {
@@ -546,6 +548,7 @@ impl RecursiveRefCounter<'_> {
     /// recursive CTE body: direct references to the recursive table in the
     /// arm's FROM clause, and all references reachable from the arm.
     fn count_arm(&self, one: &ast::OneSelect, scope: &mut RecursiveRefScope) -> (usize, usize) {
+        #[recursive::recursive]
         fn count_direct_in_from_table(
             counter: &RecursiveRefCounter,
             table: &ast::SelectTable,

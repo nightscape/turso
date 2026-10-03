@@ -1886,6 +1886,7 @@ impl ProgramState {
         }
     }
 
+    #[recursive::recursive]
     pub(crate) fn metrics(&self) -> StatementMetrics {
         let mut metrics = self.metrics.clone();
         self.pending_counts().add_to(&mut metrics);
@@ -1898,6 +1899,7 @@ impl ProgramState {
         metrics
     }
 
+    #[recursive::recursive]
     pub(crate) fn reset_metrics(&mut self) {
         self.sync_step_counts();
         self.metrics.reset();
@@ -1907,6 +1909,7 @@ impl ProgramState {
         }
     }
 
+    #[recursive::recursive]
     pub(crate) fn reset_stmt_status(&mut self, counter: crate::statement::StatementStatusCounter) {
         self.sync_step_counts();
         match counter {
@@ -2587,6 +2590,13 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     pub destroys_btree: bool,
+}
+
+impl Drop for PreparedProgram {
+    #[recursive::recursive]
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.insns));
+    }
 }
 
 #[derive(Clone)]
