@@ -3114,6 +3114,19 @@ impl Connection {
         Ok(name)
     }
 
+    pub fn register_foreign_table(
+        &self,
+        name: &str,
+        fdw: Arc<dyn crate::foreign::ForeignDataWrapper>,
+    ) -> Result<()> {
+        self.register_virtual_table(crate::VirtualTable::new_foreign(
+            self.dialect().as_ref(),
+            name,
+            fdw,
+        )?)?;
+        Ok(())
+    }
+
     pub fn current_schema(&self) -> Arc<Schema> {
         self.schema.read().clone()
     }

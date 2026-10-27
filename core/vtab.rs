@@ -94,6 +94,28 @@ impl VirtualTable {
         })
     }
 
+    pub fn new_foreign(
+        dialect: &(impl crate::dialect::Dialect + ?Sized),
+        name: &str,
+        fdw: Arc<dyn crate::foreign::ForeignDataWrapper>,
+    ) -> crate::Result<Arc<VirtualTable>> {
+        let (definitions, strict) = Self::parse_create_table_columns(dialect, &fdw.schema_sql())?;
+        let columns = Self::columns_from_definitions(&definitions)?;
+        let adapter = crate::foreign::ForeignTableAdapter::new(fdw, definitions);
+        let vtab = VirtualTable {
+            name: name.to_owned(),
+            columns,
+            strict,
+            kind: VTabKind::VirtualTable,
+            vtab_type: VirtualTableType::Internal(Arc::new(RwLock::new(adapter))),
+            vtab_id: VTAB_ID_COUNTER.fetch_add(1, Ordering::Acquire),
+            is_droppable: true,
+            innocuous: false,
+            ident_rules: dialect.ident_rules(),
+        };
+        Ok(Arc::new(vtab))
+    }
+
     pub(crate) fn function(
         dialect: &dyn crate::dialect::Dialect,
         name: &str,
@@ -194,19 +216,24 @@ impl VirtualTable {
         dialect: &(impl crate::dialect::Dialect + ?Sized),
         schema: String,
     ) -> crate::Result<(Vec<Column>, bool)> {
+        let (definitions, strict) = Self::parse_create_table_columns(dialect, &schema)?;
+        Ok((Self::columns_from_definitions(&definitions)?, strict))
+    }
+
+    fn parse_create_table_columns(
+        dialect: &(impl crate::dialect::Dialect + ?Sized),
+        schema: &str,
+    ) -> crate::Result<(Vec<ast::ColumnDefinition>, bool)> {
         if let ast::Cmd::Stmt(ast::Stmt::CreateTable {
             body:
                 ast::CreateTableBody::ColumnsAndConstraints {
                     columns, options, ..
                 },
             ..
-        }) = crate::dialect::parse_statement(dialect, &schema)?.ok_or_else(|| {
+        }) = crate::dialect::parse_statement(dialect, schema)?.ok_or_else(|| {
             LimboError::ParseError("Failed to parse schema from virtual table module".to_string())
         })? {
-            Ok((
-                Self::columns_from_definitions(&columns)?,
-                options.contains_strict(),
-            ))
+            Ok((columns, options.contains_strict()))
         } else {
             Err(LimboError::ParseError(
                 "Failed to parse schema from virtual table module".to_string(),
