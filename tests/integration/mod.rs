@@ -25,6 +25,7 @@ mod fuzz_transaction;
 mod incremental_view;
 mod index_method;
 mod integrity_check;
+mod matview_exists_decorrelation;
 #[cfg(feature = "io_memory_yield")]
 mod memory_yield;
 #[cfg(all(
