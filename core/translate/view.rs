@@ -735,6 +735,22 @@ pub fn translate_drop_view(
         Vec::new()
     };
 
+    if is_materialized_view {
+        let view_indexes: Vec<_> = resolver.with_schema(database_id, |s| {
+            s.get_indices(namespace.id, &normalized_view_name)
+                .cloned()
+                .collect()
+        });
+        for index in &view_indexes {
+            program.emit_insn(Insn::Destroy {
+                db: database_id,
+                root: index.root_page,
+                former_root_reg: 0, // No autovacuum
+                is_temp: 0,
+            });
+        }
+    }
+
     // Destroy the internal tables' btrees and indexes (those that exist).
     for internal_table_name in &internal_table_names {
         let internal_indexes: Vec<_> = resolver.with_schema(database_id, |s| {

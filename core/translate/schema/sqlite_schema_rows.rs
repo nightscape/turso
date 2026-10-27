@@ -820,9 +820,9 @@ fn emit_drop_view_row(
     });
     program.preassign_label_to_next_insn(loop_start_label);
 
-    // Column 0 is type, column 1 is name. The name column keeps the case
-    // that CREATE VIEW gave the name, so compare it without case, as the
-    // deletes of the rows of tables and indexes do.
+    // Column 0 is type, column 1 is name, column 2 is tbl_name. The name
+    // columns keep the case that CREATE VIEW gave the name, so compare them
+    // without case, as the deletes of the rows of tables and indexes do.
     let col0_reg = program.alloc_register();
     let col1_reg = program.alloc_register();
 
@@ -831,10 +831,20 @@ fn emit_drop_view_row(
 
     let skip_delete_label = program.allocate_label();
 
+    // Delete the view row (type='view' and name=view_name) and the rows of
+    // the view's indexes (type='index' and tbl_name=view_name).
+    let not_a_view_row_label = program.allocate_label();
+    let delete_row_label = program.allocate_label();
+    let index_type_reg = program.alloc_register();
+    let col2_reg = program.alloc_register();
+    program.emit_insn(Insn::String8 {
+        dest: index_type_reg,
+        value: "index".to_string(),
+    });
     program.emit_insn(Insn::Ne {
         lhs: col0_reg,
         rhs: type_reg,
-        target_pc: skip_delete_label,
+        target_pc: not_a_view_row_label,
         flags: CmpInsFlags::default(),
         collation: CollationSeq::for_internal_values(),
     });
@@ -845,6 +855,26 @@ fn emit_drop_view_row(
         flags: CmpInsFlags::default(),
         collation: name_collation(ctx),
     });
+    program.emit_insn(Insn::Goto {
+        target_pc: delete_row_label,
+    });
+    program.preassign_label_to_next_insn(not_a_view_row_label);
+    program.emit_insn(Insn::Ne {
+        lhs: col0_reg,
+        rhs: index_type_reg,
+        target_pc: skip_delete_label,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_column_or_rowid(sqlite_schema_cursor_id, 2, col2_reg);
+    program.emit_insn(Insn::Ne {
+        lhs: col2_reg,
+        rhs: view_name_reg,
+        target_pc: skip_delete_label,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::NOCASE,
+    });
+    program.preassign_label_to_next_insn(delete_row_label);
     program.emit_insn(Insn::RowId {
         cursor_id: sqlite_schema_cursor_id,
         dest: rowid_reg,
