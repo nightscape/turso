@@ -35,6 +35,7 @@ pub mod explain;
 pub mod hash_table;
 pub mod insn;
 pub mod metrics;
+mod row_change;
 pub mod rowset;
 pub mod sorter;
 pub mod vacuum;
@@ -901,9 +902,8 @@ impl ActiveOpStateSlot {
         Delete,
         OpDeleteState,
         OpDeleteState {
-            sub_state: OpDeleteSubState::MaybeCaptureRecord,
-            route: None,
-            deleted_record: None,
+            sub_state: OpDeleteSubState::ResolveViewRoute,
+            view_change: None,
         }
     );
     active_state_accessor!(
@@ -949,9 +949,8 @@ impl ActiveOpStateSlot {
         Insert,
         OpInsertState,
         OpInsertState {
-            sub_state: OpInsertSubState::MaybeCaptureRecord,
-            route: None,
-            old_record: None,
+            sub_state: OpInsertSubState::ResolveViewRoute,
+            view_change: None,
             is_noop_update: false,
         }
     );
@@ -5229,8 +5228,7 @@ mod tests {
 
         *state.active_op_state.insert() = OpInsertState {
             sub_state: OpInsertSubState::Seek,
-            route: None,
-            old_record: None,
+            view_change: None,
             is_noop_update: false,
         };
         state.seek_state = OpSeekState::MoveLast;
