@@ -35,7 +35,7 @@ pub mod explain;
 pub mod hash_table;
 pub mod insn;
 pub mod metrics;
-mod row_change;
+pub(crate) mod row_change;
 pub mod rowset;
 pub mod sorter;
 pub mod vacuum;
@@ -3675,6 +3675,7 @@ impl Program {
                     connection.rollback_temp_schema();
                 } else {
                     connection.commit_temp_schema();
+                    connection.dispatch_staged_row_changes();
                 }
             }
         }
