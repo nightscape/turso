@@ -363,15 +363,17 @@ impl MaintenanceCompiler<'_> {
                         dag::JoinKind::Inner => {
                             emit_inner_join(program, node, &contract, input, &mut new_resolver())?
                         }
-                        dag::JoinKind::Semi | dag::JoinKind::Anti => emit_semi_or_anti_join(
-                            program,
-                            node,
-                            *kind,
-                            &contract,
-                            input,
-                            schema,
-                            &mut new_resolver(),
-                        )?,
+                        dag::JoinKind::Semi | dag::JoinKind::Anti | dag::JoinKind::Mark { .. } => {
+                            emit_semi_or_anti_join(
+                                program,
+                                node,
+                                *kind,
+                                &contract,
+                                input,
+                                schema,
+                                &mut new_resolver(),
+                            )?
+                        }
                     }
                 }
                 dag::OpNode::Pad {
