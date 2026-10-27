@@ -60,6 +60,7 @@ mod test_ivm_json_group_array_multiset_negative;
 mod test_ivm_left_join;
 mod test_ivm_left_join_aggregate_duplicate;
 mod test_ivm_matview_first_open_partial;
+mod test_ivm_recursive_cte_fixpoint;
 mod test_ivm_refresh;
 mod test_ivm_refresh_dependent_matview;
 mod test_ivm_refresh_in_transaction;

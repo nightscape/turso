@@ -83,6 +83,9 @@ use arrangement::publish_node_output;
 mod top_k;
 use top_k::emit_top_k;
 
+mod fixpoint;
+use fixpoint::emit_fixpoint;
+
 /// What the maintenance program reads as its input relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MaintenanceInput {
@@ -306,6 +309,9 @@ impl MaintenanceCompiler<'_> {
     /// The output table is keyed by [`dag::NodeId`], making fan-out explicit:
     /// downstream nodes consume the already-compiled [`NodeOutput`] of each
     /// declared input rather than recursively re-emitting its subtree.
+    ///
+    /// The nodes of a recursive CTE's recursive arm are emitted by their
+    /// fixpoint, which runs them once per round.
     fn emit_plan_nodes(
         &self,
         program: &mut ProgramBuilder,
@@ -313,7 +319,6 @@ impl MaintenanceCompiler<'_> {
         input: MaintenanceInput,
     ) -> Result<NodeOutput> {
         let dag = plan.dag();
-        let operator_states = plan.operator_states();
         let Self {
             view_name,
             schema,
@@ -323,127 +328,31 @@ impl MaintenanceCompiler<'_> {
         let qualifiers = connection.qualifiers(schema);
         // Each operator gets its own resolver, so its expression cache starts empty.
         let new_resolver = || self.resolver(&qualifiers, &syms);
+        let mut in_recursive_arm = vec![false; dag.nodes.len()];
+        for node in &dag.nodes {
+            if let dag::OpNode::Fixpoint {
+                inputs: [_, step],
+                body_start,
+            } = node
+            {
+                in_recursive_arm[*body_start..=*step].fill(true);
+            }
+        }
         let mut outputs: Vec<Option<NodeOutput>> = vec![None; dag.nodes.len()];
         for node_id in 0..dag.nodes.len() {
-            let node = MaintenanceNode {
+            if in_recursive_arm[node_id] {
+                continue;
+            }
+            outputs[node_id] = Some(emit_node(
+                program,
                 view_name,
-                state: operator_states.for_node(node_id)?,
-            };
-            // The delta stream of input `upstream_id` of a node of kind `kind`.
-            let input_stream = |program: &mut ProgramBuilder, kind: &str, upstream_id| {
-                let upstream = compiled_input(&outputs, kind, node_id, upstream_id)?;
-                materialize_node_output(program, view_name, upstream_id, upstream, input)
-            };
-            let output = match &dag.nodes[node_id] {
-                dag::OpNode::Scan { .. } => scan_node_output(dag, node_id, node.output(), schema)?,
-                dag::OpNode::Filter {
-                    input: upstream,
-                    predicate,
-                } => {
-                    let upstream = input_stream(program, "filter", *upstream)?;
-                    emit_filter(program, node, &upstream, predicate, &mut new_resolver())?
-                }
-                dag::OpNode::Project {
-                    input: upstream,
-                    projections,
-                } => {
-                    let upstream = input_stream(program, "project", *upstream)?;
-                    emit_project(program, node, &upstream, projections, &mut new_resolver())?
-                }
-                dag::OpNode::Alias {
-                    input: upstream, ..
-                } => {
-                    let upstream = input_stream(program, "alias", *upstream)?;
-                    emit_alias(program, node, &upstream)?
-                }
-                dag::OpNode::Join { inputs, on, kind } => {
-                    let declared_inputs = [
-                        compiled_input(&outputs, "join", node_id, inputs[0])?,
-                        compiled_input(&outputs, "join", node_id, inputs[1])?,
-                    ];
-                    let contract = JoinContract::from_outputs(declared_inputs, on)?;
-                    match kind {
-                        dag::JoinKind::Inner => {
-                            emit_inner_join(program, node, &contract, input, &mut new_resolver())?
-                        }
-                        dag::JoinKind::Semi | dag::JoinKind::Anti | dag::JoinKind::Mark { .. } => {
-                            emit_semi_or_anti_join(
-                                program,
-                                node,
-                                *kind,
-                                &contract,
-                                input,
-                                schema,
-                                &mut new_resolver(),
-                            )?
-                        }
-                    }
-                }
-                dag::OpNode::Pad {
-                    input: upstream,
-                    before,
-                    ..
-                } => {
-                    let upstream = input_stream(program, "pad", *upstream)?;
-                    emit_pad(program, node, &upstream, before)?
-                }
-                dag::OpNode::SetOp {
-                    inputs: set_inputs,
-                    operators,
-                    prefix_len,
-                    key_columns,
-                    ..
-                } => {
-                    let mut channels = Vec::with_capacity(set_inputs.len());
-                    for upstream_id in set_inputs {
-                        channels.push(input_stream(program, "set-op", *upstream_id)?);
-                    }
-                    emit_set_op(
-                        program,
-                        node,
-                        &channels,
-                        operators,
-                        *prefix_len,
-                        key_columns,
-                        schema,
-                    )?
-                }
-                dag::OpNode::Aggregate {
-                    input: upstream,
-                    group_exprs,
-                    group_keys,
-                    aggregates,
-                    multiset_keys,
-                    scalar,
-                    ..
-                } => {
-                    let upstream = input_stream(program, "aggregate", *upstream)?;
-                    emit_group_aggregate(
-                        program,
-                        node,
-                        &upstream,
-                        group_exprs,
-                        group_keys,
-                        aggregates,
-                        multiset_keys,
-                        *scalar,
-                        input,
-                        schema,
-                        &mut new_resolver(),
-                    )?
-                }
-                dag::OpNode::TopK {
-                    input: upstream,
-                    sort_keys,
-                    limit,
-                    offset,
-                } => {
-                    let upstream = input_stream(program, "top-k", *upstream)?;
-                    emit_top_k(program, node, &upstream, sort_keys, *limit, *offset, schema)?
-                }
-            };
-            let output = publish_node_output(program, node, output, input, schema)?;
-            outputs[node_id] = Some(output);
+                plan,
+                node_id,
+                &outputs,
+                input,
+                schema,
+                &new_resolver,
+            )?);
         }
 
         outputs[dag.root].take().ok_or_else(|| {
@@ -473,6 +382,149 @@ impl MaintenanceCompiler<'_> {
             RoleId::SUPERUSER,
             crate::statement::StatementOrigin::InternalHelper,
         )
+    }
+}
+
+/// Emit one node from its inputs' outputs and publish its output.
+#[expect(clippy::too_many_arguments)]
+fn emit_node<'r>(
+    program: &mut ProgramBuilder,
+    view_name: &str,
+    plan: &MaintenancePlan,
+    node_id: dag::NodeId,
+    outputs: &[Option<NodeOutput>],
+    input: MaintenanceInput,
+    schema: &Schema,
+    new_resolver: &dyn Fn() -> Resolver<'r>,
+) -> Result<NodeOutput> {
+    let dag = plan.dag();
+    let node = MaintenanceNode {
+        view_name,
+        state: plan.operator_states().for_node(node_id)?,
+    };
+    // The delta stream of input `upstream_id` of a node of kind `kind`.
+    let input_stream = |program: &mut ProgramBuilder, kind: &str, upstream_id| {
+        let upstream = compiled_input(outputs, kind, node_id, upstream_id)?;
+        materialize_node_output(program, view_name, upstream_id, upstream, input)
+    };
+    {
+        let output = match &dag.nodes[node_id] {
+            dag::OpNode::Scan { .. } => scan_node_output(dag, node_id, node.output(), schema)?,
+            dag::OpNode::RecursiveInput { .. } => {
+                return Err(LimboError::InternalError(format!(
+                    "recursive CTE input {node_id} was emitted outside its fixpoint"
+                )))
+            }
+            dag::OpNode::Fixpoint { .. } => {
+                emit_fixpoint(program, node, plan, outputs, input, schema, new_resolver)?
+            }
+            dag::OpNode::Filter {
+                input: upstream,
+                predicate,
+            } => {
+                let upstream = input_stream(program, "filter", *upstream)?;
+                emit_filter(program, node, &upstream, predicate, &mut new_resolver())?
+            }
+            dag::OpNode::Project {
+                input: upstream,
+                projections,
+            } => {
+                let upstream = input_stream(program, "project", *upstream)?;
+                emit_project(program, node, &upstream, projections, &mut new_resolver())?
+            }
+            dag::OpNode::Alias {
+                input: upstream, ..
+            } => {
+                let upstream = input_stream(program, "alias", *upstream)?;
+                emit_alias(program, node, &upstream)?
+            }
+            dag::OpNode::Join { inputs, on, kind } => {
+                let declared_inputs = [
+                    compiled_input(outputs, "join", node_id, inputs[0])?,
+                    compiled_input(outputs, "join", node_id, inputs[1])?,
+                ];
+                let contract = JoinContract::from_outputs(declared_inputs, on)?;
+                match kind {
+                    dag::JoinKind::Inner => {
+                        emit_inner_join(program, node, &contract, input, &mut new_resolver())?
+                    }
+                    dag::JoinKind::Semi | dag::JoinKind::Anti | dag::JoinKind::Mark { .. } => {
+                        emit_semi_or_anti_join(
+                            program,
+                            node,
+                            *kind,
+                            &contract,
+                            input,
+                            schema,
+                            &mut new_resolver(),
+                        )?
+                    }
+                }
+            }
+            dag::OpNode::Pad {
+                input: upstream,
+                before,
+                ..
+            } => {
+                let upstream = input_stream(program, "pad", *upstream)?;
+                emit_pad(program, node, &upstream, before)?
+            }
+            dag::OpNode::SetOp {
+                inputs: set_inputs,
+                operators,
+                prefix_len,
+                key_columns,
+                ..
+            } => {
+                let mut channels = Vec::with_capacity(set_inputs.len());
+                for upstream_id in set_inputs {
+                    channels.push(input_stream(program, "set-op", *upstream_id)?);
+                }
+                emit_set_op(
+                    program,
+                    node,
+                    &channels,
+                    operators,
+                    *prefix_len,
+                    key_columns,
+                    schema,
+                )?
+            }
+            dag::OpNode::Aggregate {
+                input: upstream,
+                group_exprs,
+                group_keys,
+                aggregates,
+                multiset_keys,
+                scalar,
+                ..
+            } => {
+                let upstream = input_stream(program, "aggregate", *upstream)?;
+                emit_group_aggregate(
+                    program,
+                    node,
+                    &upstream,
+                    group_exprs,
+                    group_keys,
+                    aggregates,
+                    multiset_keys,
+                    *scalar,
+                    input,
+                    schema,
+                    &mut new_resolver(),
+                )?
+            }
+            dag::OpNode::TopK {
+                input: upstream,
+                sort_keys,
+                limit,
+                offset,
+            } => {
+                let upstream = input_stream(program, "top-k", *upstream)?;
+                emit_top_k(program, node, &upstream, sort_keys, *limit, *offset, schema)?
+            }
+        };
+        publish_node_output(program, node, output, input, schema)
     }
 }
 

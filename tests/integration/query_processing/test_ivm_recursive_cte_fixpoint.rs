@@ -1,0 +1,175 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
+use turso_core::storage::{BTreeWriteYieldPoint, BTREE_WRITE_YIELD_FAMILY};
+use turso_core::{
+    ConnectOpts, Connection, Database, DatabaseOpts, OpenFlags, SessionRole, StepResult,
+};
+use turso_sqlite::SqliteDialect;
+
+/// Yields at the `fire_at`-th balance of the btree `selection_key` names,
+/// and counts every balance.
+#[derive(Debug)]
+struct NthBalanceYield {
+    selection_key: u64,
+    fire_at: u64,
+    hits: AtomicU64,
+}
+
+impl YieldInjector for NthBalanceYield {
+    fn should_yield(&self, _instance_id: u64, selection_key: u64, point: YieldPoint) -> bool {
+        if point != BTreeWriteYieldPoint::AfterInsertOverflowCellBeforeBalance.point()
+            || selection_key != self.selection_key
+        {
+            return false;
+        }
+        self.hits.fetch_add(1, Ordering::AcqRel) + 1 == self.fire_at
+    }
+}
+
+const VIEW: &str = "CREATE MATERIALIZED VIEW tree AS \
+     WITH RECURSIVE t(id, payload, depth) AS ( \
+       SELECT id, payload, 0 FROM node WHERE parent IS NULL \
+       UNION ALL \
+       SELECT n.id, n.payload, t.depth + 1 FROM node n JOIN t ON n.parent = t.id) \
+     SELECT id, depth, length(payload) FROM t";
+
+const FRESH: &str = "WITH RECURSIVE t(id, payload, depth) AS ( \
+       SELECT id, payload, 0 FROM node WHERE parent IS NULL \
+       UNION ALL \
+       SELECT n.id, n.payload, t.depth + 1 FROM node n JOIN t ON n.parent = t.id) \
+     SELECT id, depth, length(payload) FROM t ORDER BY id";
+
+/// Four levels of 12 rows below root 1; every row carries a 3000-byte
+/// payload, so each round's writes to the CTE table balance its btree.
+const BULK_INSERT: &str =
+    "WITH RECURSIVE c(x) AS (SELECT 2 UNION ALL SELECT x + 1 FROM c WHERE x < 49) \
+     INSERT INTO node SELECT x, CASE WHEN x < 14 THEN 1 ELSE x - 12 END, zeroblob(3000) FROM c";
+
+fn open(name: &str) -> Arc<Connection> {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::MemoryIO::new());
+    let db = Database::open_file_with_flags(
+        io,
+        name,
+        OpenFlags::default(),
+        DatabaseOpts::new().with_views(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    db.connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap()
+}
+
+fn rows(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<String>> {
+    conn.query(sql)
+        .unwrap()
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.iter().map(|value| value.to_string()).collect())
+        .collect()
+}
+
+#[test]
+fn a_yield_while_writing_the_cte_table_resumes_in_the_same_round() {
+    let conn = open("fixpoint-yield.db");
+    conn.execute("CREATE TABLE node(id INTEGER PRIMARY KEY, parent INTEGER, payload BLOB)")
+        .unwrap();
+    conn.execute("INSERT INTO node VALUES (1, NULL, zeroblob(3000))")
+        .unwrap();
+    conn.execute(VIEW).unwrap();
+    let cte_table_root: i64 = rows(
+        &conn,
+        "SELECT rootpage FROM sqlite_schema WHERE type = 'table' \
+         AND name LIKE '__turso_internal_dbsp_state_v%_tree__n%'",
+    )[0][0]
+        .parse()
+        .unwrap();
+    let selection_key = BTREE_WRITE_YIELD_FAMILY ^ cte_table_root as u64;
+
+    let counter = Arc::new(NthBalanceYield {
+        selection_key,
+        fire_at: 0,
+        hits: AtomicU64::new(0),
+    });
+    conn.execute("BEGIN").unwrap();
+    conn.set_yield_injector(Some(counter.clone()));
+    conn.execute(BULK_INSERT).unwrap();
+    conn.set_yield_injector(None);
+    conn.execute("ROLLBACK").unwrap();
+    let total_hits = counter.hits.load(Ordering::Acquire);
+    assert!(
+        total_hits > 4,
+        "the bulk insert balanced the CTE table {total_hits} times"
+    );
+
+    let injector = Arc::new(NthBalanceYield {
+        selection_key,
+        fire_at: total_hits / 2 + 1,
+        hits: AtomicU64::new(0),
+    });
+    conn.set_yield_injector(Some(injector.clone()));
+    let mut stmt = conn.prepare(BULK_INSERT).unwrap();
+    let mut yields = 0;
+    loop {
+        match stmt.step().unwrap() {
+            StepResult::Yield => yields += 1,
+            StepResult::IO => stmt._io().step().unwrap(),
+            StepResult::Done => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    drop(stmt);
+    conn.set_yield_injector(None);
+
+    assert_eq!(yields, 1);
+    assert_eq!(injector.hits.load(Ordering::Acquire), total_hits);
+    assert_eq!(
+        rows(&conn, "SELECT * FROM tree ORDER BY id"),
+        rows(&conn, FRESH)
+    );
+    assert_eq!(
+        rows(&conn, "SELECT count(*) FROM tree"),
+        vec![vec!["49".to_string()]]
+    );
+    assert_eq!(
+        rows(&conn, "PRAGMA integrity_check"),
+        vec![vec!["ok".to_string()]]
+    );
+}
+
+/// Phase 2 measures this: the recursive arm joins each round's rows with
+/// a full scan of `block`.
+#[test]
+#[ignore = "timing of a 10 000-block view creation"]
+fn create_a_path_view_over_ten_thousand_blocks() {
+    let conn = open("fixpoint-ten-thousand-blocks.db");
+    conn.execute("CREATE TABLE block(id INTEGER PRIMARY KEY, parent_id INTEGER, content TEXT)")
+        .unwrap();
+    conn.execute(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10000) \
+         INSERT INTO block SELECT x, CASE WHEN x <= 10 THEN NULL ELSE x / 10 END, 'b' || x FROM c",
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    conn.execute(
+        "CREATE MATERIALIZED VIEW block_with_path AS \
+         WITH RECURSIVE paths AS ( \
+           SELECT id, parent_id, content, '/' || id AS path FROM block WHERE parent_id IS NULL \
+           UNION ALL \
+           SELECT b.id, b.parent_id, b.content, p.path || '/' || b.id \
+           FROM block b JOIN paths p ON b.parent_id = p.id) \
+         SELECT * FROM paths",
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        rows(&conn, "SELECT count(*) FROM block_with_path"),
+        vec![vec!["10000".to_string()]]
+    );
+    eprintln!("CREATE of block_with_path over 10 000 blocks took {elapsed:?}");
+}
