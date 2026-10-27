@@ -88,6 +88,7 @@ pub(crate) fn bind_names_in_stored_expressions(
         | ast::Stmt::DropTrigger { .. }
         | ast::Stmt::DropView { .. }
         | ast::Stmt::AlterType { .. }
+        | ast::Stmt::RefreshMaterializedView { .. }
         | ast::Stmt::DropType { .. }
         | ast::Stmt::DropDomain { .. }
         | ast::Stmt::Insert { .. }

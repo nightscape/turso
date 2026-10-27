@@ -215,6 +215,15 @@ pub fn check_statement_privileges(
                 Object::View(view_name.name.as_str().to_string()),
             )
         }
+        ast::Stmt::RefreshMaterializedView { view_name } => {
+            if may_act_as_owner_of_table(resolver, connection, view_name) {
+                return Ok(());
+            }
+            PermissionDenied::owner(
+                Action::Alter,
+                Object::View(view_name.name.as_str().to_string()),
+            )
+        }
         ast::Stmt::DropTrigger { trigger_name, .. } => PermissionDenied::owner(
             Action::Drop,
             Object::Trigger(trigger_name.name.as_str().to_string()),

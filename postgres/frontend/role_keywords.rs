@@ -113,6 +113,7 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
         | ast::Stmt::Insert { .. }
         | ast::Stmt::Optimize { .. }
         | ast::Stmt::Pragma { .. }
+        | ast::Stmt::RefreshMaterializedView { .. }
         | ast::Stmt::Reindex { .. }
         | ast::Stmt::Release { .. }
         | ast::Stmt::Rollback { .. }

@@ -404,6 +404,12 @@ impl WriteSql for Stmt {
                 s.keyword("AS")?;
                 select.write_sql(s, context)
             }
+            Self::RefreshMaterializedView { view_name } => {
+                s.keyword("REFRESH")?;
+                s.keyword("MATERIALIZED")?;
+                s.keyword("VIEW")?;
+                view_name.write_sql(s, context)
+            }
             Self::CreateMaterializedView {
                 if_not_exists,
                 view_name,

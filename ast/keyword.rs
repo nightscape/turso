@@ -139,6 +139,7 @@ quoted_keywords! {
     b"RANGE",
     b"RECURSIVE",
     b"REFERENCES",
+    b"REFRESH",
     b"REGEXP",
     b"REINDEX",
     b"RELEASE",
