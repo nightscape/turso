@@ -225,7 +225,7 @@ pub use types::array_text::{
     array_text, parse_text_array_of_texts, parse_text_array_of_texts_value, parse_text_array_value,
     read_text_array_of_texts, text_array_literal, ArrayTextError,
 };
-pub use types::{IOResult, Value, ValueBlob, ValueRef};
+pub use types::{CallbackId, IOResult, Value, ValueBlob, ValueRef};
 pub use util::{
     database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
     SchemaExprOwner,

@@ -865,6 +865,7 @@ pub struct Database<
     registry_key: OnceLock<DatabaseKey>,
 
     page_codec_id: Option<PageCodecId>,
+    pub(crate) change_callbacks: parking_lot::RwLock<Vec<types::ChangeCallbackEntry>>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -1048,6 +1049,7 @@ impl Database {
             registry_key: OnceLock::new(),
 
             page_codec_id: options.page_codec.as_deref().map(PageCodec::codec_id),
+            change_callbacks: parking_lot::RwLock::new(Vec::new()),
 
             durable_storage: options.durable_storage.clone(),
         };
