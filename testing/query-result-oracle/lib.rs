@@ -271,22 +271,33 @@ fn describe_side(
     }
 }
 
-/// A built-in SQL collation, for a column whose value a query chose among
-/// several values that compare equal under it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How to compare a column whose value a query chose among several values
+/// that match: a built-in SQL collation, or the unordered elements of an
+/// aggregate result.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChosenValueCollation {
     Binary,
     NoCase,
     RTrim,
+    /// A `json_group_array` result: its elements are in no defined order.
+    JsonArray,
+    /// A `group_concat` result with this separator: its parts are in no
+    /// defined order.
+    Concat(String),
 }
 
 impl ChosenValueCollation {
-    /// Parse a built-in collation name, ignoring case.
+    /// Parse a built-in collation name, ignoring case, `json_group_array`, or
+    /// `group_concat:<separator>`.
     pub fn from_name(name: &str) -> Option<Self> {
+        if let Some(separator) = name.strip_prefix("group_concat:") {
+            return Some(Self::Concat(separator.to_string()));
+        }
         match name.to_ascii_uppercase().as_str() {
             "BINARY" => Some(Self::Binary),
             "NOCASE" => Some(Self::NoCase),
             "RTRIM" => Some(Self::RTrim),
+            "JSON_GROUP_ARRAY" => Some(Self::JsonArray),
             _ => None,
         }
     }
@@ -294,7 +305,7 @@ impl ChosenValueCollation {
 
 /// How a result column compares whose value a query chose among several
 /// values that compare equal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChosenValue {
     /// The collation under which the text values compare equal.
     pub collation: ChosenValueCollation,
@@ -320,20 +331,64 @@ impl ChosenValue {
     /// One fixed member of `value`'s class: values equal under this
     /// comparison map to the same member. The collation only applies to
     /// text: NOCASE folds ASCII letters, RTRIM ignores trailing spaces.
-    fn class_member(self, value: &Value) -> Value {
+    /// Aggregate text is equal when it has the same elements.
+    fn class_member(&self, value: &Value) -> Value {
         match value {
             Value::Real(real) if self.integer_matches_real => match real_as_exact_integer(*real) {
                 Some(integer) => Value::Integer(integer),
                 None => value.clone(),
             },
-            Value::Text(text) => Value::Text(match self.collation {
+            Value::Text(text) => Value::Text(match &self.collation {
                 ChosenValueCollation::Binary => text.clone(),
                 ChosenValueCollation::NoCase => text.to_ascii_lowercase(),
                 ChosenValueCollation::RTrim => text.trim_end_matches(' ').to_string(),
+                ChosenValueCollation::JsonArray => sorted_json_array_elements(text).join(","),
+                ChosenValueCollation::Concat(separator) => {
+                    let mut parts: Vec<&str> = text.split(separator.as_str()).collect();
+                    parts.sort_unstable();
+                    parts.join(separator)
+                }
             }),
             Value::Null | Value::Integer(_) | Value::Real(_) | Value::Blob(_) => value.clone(),
         }
     }
+}
+
+/// The top-level elements of the JSON array text `array`, sorted. Splits at
+/// the commas outside strings, objects and arrays.
+fn sorted_json_array_elements(array: &str) -> Vec<&str> {
+    let inner = array
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .expect("a json_group_array result is a JSON array");
+    let mut elements = Vec::new();
+    let (mut depth, mut in_string, mut escaped, mut start) = (0usize, false, false, 0);
+    for (index, byte) in inner.bytes().enumerate() {
+        if in_string {
+            match (escaped, byte) {
+                (true, _) => escaped = false,
+                (false, b'\\') => escaped = true,
+                (false, b'"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                elements.push(&inner[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if !inner.is_empty() {
+        elements.push(&inner[start..]);
+    }
+    elements.sort_unstable();
+    elements
 }
 
 /// The integer equal to `real`, when one exists.
@@ -365,7 +420,7 @@ pub fn diff_result_sets_with_chosen_values(
             .iter()
             .enumerate()
             .map(
-                |(column, value)| match chosen.get(column).copied().flatten() {
+                |(column, value)| match chosen.get(column).and_then(Option::as_ref) {
                     Some(chosen_value) => chosen_value.class_member(value),
                     None => value.clone(),
                 },
@@ -558,7 +613,7 @@ mod tests {
     #[test]
     fn json_array_columns_match_when_they_have_the_same_elements_in_any_order() {
         let text = |value: &str| vec![Value::Text(value.to_string())];
-        let chosen = [ChosenValueCollation::from_name("json_group_array")];
+        let chosen = [ChosenValueCollation::from_name("json_group_array").map(ChosenValue::from)];
         let view = result(1, vec![text(r#"["b",null,1,{"k":[1,2]},"a,b"]"#)]);
 
         let reordered = result(1, vec![text(r#"[1,"a,b",{"k":[1,2]},"b",null]"#)]);
@@ -579,7 +634,7 @@ mod tests {
     #[test]
     fn group_concat_columns_match_when_they_have_the_same_parts_in_any_order() {
         let text = |value: &str| vec![Value::Text(value.to_string())];
-        let chosen = [ChosenValueCollation::from_name("group_concat: | ")];
+        let chosen = [ChosenValueCollation::from_name("group_concat: | ").map(ChosenValue::from)];
         let view = result(1, vec![text("b | a | c")]);
 
         let reordered = result(1, vec![text("c | b | a")]);

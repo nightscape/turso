@@ -998,8 +998,9 @@ fn chosen_columns(
             let items = from_items(sqlite_conn, select.with.as_ref(), from, open_ctes);
             for (fed, read) in fed.iter_mut().zip(read_columns(result_columns, &items)) {
                 if let Some(read) = read {
+                    let integer_matches_real = read.integer_matches_real;
                     let fed = fed.get_or_insert(read);
-                    fed.integer_matches_real |= read.integer_matches_real;
+                    fed.integer_matches_real |= integer_matches_real;
                 }
             }
         }
@@ -1360,7 +1361,7 @@ struct FromItem {
 
 impl FromItem {
     fn chosen_at(&self, index: usize) -> Option<ChosenValue> {
-        self.chosen.get(index).copied().flatten()
+        self.chosen.get(index).cloned().flatten()
     }
 
     fn is_named(&self, name: &Name) -> bool {
