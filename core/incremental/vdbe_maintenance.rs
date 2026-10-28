@@ -80,6 +80,9 @@ mod members;
 mod arrangement;
 use arrangement::publish_node_output;
 
+mod top_k;
+use top_k::emit_top_k;
+
 /// What the maintenance program reads as its input relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MaintenanceInput {
@@ -428,6 +431,15 @@ impl MaintenanceCompiler<'_> {
                         schema,
                         &mut new_resolver(),
                     )?
+                }
+                dag::OpNode::TopK {
+                    input: upstream,
+                    sort_keys,
+                    limit,
+                    offset,
+                } => {
+                    let upstream = input_stream(program, "top-k", *upstream)?;
+                    emit_top_k(program, node, &upstream, sort_keys, *limit, *offset, schema)?
                 }
             };
             let output = publish_node_output(program, node, output, input, schema)?;
