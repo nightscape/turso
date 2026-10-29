@@ -162,19 +162,23 @@ pub(crate) fn compile_maintenance_program(
         schema,
         connection,
     };
-    let plan = compiler.build_plan(select)?;
-    let program = compiler.compile_plan(
-        &plan,
-        input,
-        &ViewSink {
-            root_page: view_root_page,
-            num_columns: num_view_columns,
-            indexes: schema
-                .get_indices(crate::namespace::NamespaceId::ROOT, view_name)
-                .cloned()
-                .collect(),
-        },
-    )?;
+    let sink = ViewSink {
+        root_page: view_root_page,
+        num_columns: num_view_columns,
+        indexes: schema
+            .get_indices(crate::namespace::NamespaceId::ROOT, view_name)
+            .cloned()
+            .collect(),
+    };
+    let program = compiler
+        .build_plan(select)
+        .and_then(|plan| compiler.compile_plan(&plan, input, &sink))
+        .map_err(|e| match e {
+            LimboError::ParseError(msg) => LimboError::ParseError(format!(
+                "materialized view '{view_name}' cannot be maintained: {msg}"
+            )),
+            e => e,
+        })?;
     connection
         .maintenance_program_cache
         .insert(key, program.prepared().clone());
