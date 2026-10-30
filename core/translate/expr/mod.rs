@@ -141,7 +141,7 @@ pub use utils::{
 pub use vectors::expr_vector_size;
 pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_volatile_function};
 pub use walk::{
-    expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,
-    expr_references_outer_query, expr_references_subquery_id, walk_expr, walk_expr_mut,
-    WalkControl,
+    expr_contains_function_that_changes_between_statements, expr_is_nondeterministic,
+    expr_is_volatile, expr_references_any_subquery, expr_references_outer_query,
+    expr_references_subquery_id, walk_expr, walk_expr_mut, WalkControl,
 };

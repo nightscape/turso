@@ -98,7 +98,7 @@ pub fn resolve_expr(
     // translation of some functions depends on where they are called, such as
     // `union_value()` on the column it writes.
     let reusable = expr.is_constant(resolver)
-        && !walk::expr_contains_function(expr, &resolver.catalog, |_| true)?;
+        && !walk::expr_contains_function(expr, &resolver.catalog, |_, _| true)?;
     if reusable {
         if let Some(reg) = program.reusable_constant_register(expr) {
             return Ok(reg);

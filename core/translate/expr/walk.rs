@@ -506,11 +506,79 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 /// value, because SQLite runs `random()` separately at each place it appears.
 ///
 pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(
+    expr_contains_function(expr, &resolver.catalog, |func, _| {
+        is_nondeterministic_scalar_like_function(func)
+    })
+}
+
+/// Returns true if this expression calls a function that can give a different
+/// value in a later statement for the same arguments.
+///
+/// Unlike [expr_is_nondeterministic], a date and time
+/// call counts only when it reads the clock or the local timezone, as in
+/// SQLite's rules for indexes and generated columns.
+pub fn expr_contains_function_that_changes_between_statements(
+    expr: &ast::Expr,
+    resolver: &Resolver<'_>,
+) -> Result<bool> {
+    expr_contains_function(expr, &resolver.catalog, |func, args| {
+        is_nondeterministic_scalar_like_function(func)
+            && !is_deterministic_datetime_call(func, args)
+    })
+}
+
+/// Whether `func` is a date and time function that gives the same value in every statement for the
+/// same arguments: no literal argument makes it read the clock or the local
+/// time zone.
+fn is_deterministic_datetime_call(func: &Func, args: &[Box<ast::Expr>]) -> bool {
+    match func {
+        Func::Scalar(ScalarFunc::Date)
+        | Func::Scalar(ScalarFunc::Time)
+        | Func::Scalar(ScalarFunc::DateTime)
+        | Func::Scalar(ScalarFunc::UnixEpoch)
+        | Func::Scalar(ScalarFunc::JulianDay) => {
+            !args.is_empty()
+                && !is_current_time_expr(args[0].as_ref())
+                && !args[1..]
+                    .iter()
+                    .any(|arg| is_unsafe_datetime_modifier(arg.as_ref()))
+        }
+        Func::Scalar(ScalarFunc::StrfTime) => {
+            args.len() >= 2
+                && !is_current_time_expr(args[1].as_ref())
+                && !args[2..]
+                    .iter()
+                    .any(|arg| is_unsafe_datetime_modifier(arg.as_ref()))
+        }
+        Func::Scalar(ScalarFunc::TimeDiff) => {
+            !args.iter().any(|arg| is_current_time_expr(arg.as_ref()))
+        }
+        _ => false,
+    }
+}
+
+fn is_current_time_expr(expr: &ast::Expr) -> bool {
+    matches!(
         expr,
-        &resolver.catalog,
-        is_nondeterministic_scalar_like_function,
+        ast::Expr::Literal(ast::Literal::String(value)) if string_literal_eq(value, "now")
+    ) || matches!(
+        expr,
+        ast::Expr::Literal(
+            ast::Literal::CurrentDate | ast::Literal::CurrentTime | ast::Literal::CurrentTimestamp
+        )
     )
+}
+
+fn is_unsafe_datetime_modifier(expr: &ast::Expr) -> bool {
+    matches!(
+        expr,
+        ast::Expr::Literal(ast::Literal::String(value))
+            if string_literal_eq(value, "localtime") || string_literal_eq(value, "utc")
+    ) || is_current_time_expr(expr)
+}
+
+fn string_literal_eq(value: &str, expected: &str) -> bool {
+    value.trim_matches('\'').eq_ignore_ascii_case(expected)
 }
 
 /// Whether `expr` is volatile: it calls a volatile scalar function, one that
@@ -522,7 +590,7 @@ pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Re
 /// the same value for the whole statement, or a function that the dialect says
 /// is stable.
 pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
-    expr_contains_function(expr, &resolver.catalog, |func| {
+    expr_contains_function(expr, &resolver.catalog, |func, _| {
         is_volatile_function(func, resolver.catalog.dialect.as_ref())
     })
 }
@@ -564,7 +632,7 @@ fn is_nondeterministic_scalar_like_function(func: &Func) -> bool {
 pub(crate) fn expr_contains_function(
     expr: &ast::Expr,
     catalog: &crate::translate::catalog::CatalogContext<'_>,
-    matches_function: impl Fn(&Func) -> bool,
+    matches_function: impl Fn(&Func, &[Box<ast::Expr>]) -> bool,
 ) -> Result<bool> {
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |e| -> Result<WalkControl> {
@@ -572,7 +640,7 @@ pub(crate) fn expr_contains_function(
             return Ok(WalkControl::SkipChildren);
         }
 
-        let func = match e {
+        let (func, args) = match e {
             ast::Expr::FunctionCall {
                 name,
                 args,
@@ -581,23 +649,29 @@ pub(crate) fn expr_contains_function(
                 within_group: _within_group,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => catalog.resolve_function(name.as_str(), args.len())?,
+            } => (
+                catalog.resolve_function(name.as_str(), args.len())?,
+                args.as_slice(),
+            ),
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
                 schema_expr: _schema_expr,
-            } => catalog.resolve_function(name.as_str(), 0)?,
+            } => (catalog.resolve_function(name.as_str(), 0)?, &[][..]),
             ast::Expr::TypedCall {
                 function,
                 args,
                 result: _result,
                 comparison: _comparison,
-            } => Some(catalog.resolve_function_id(*function, args.len())?),
-            _ => None,
+            } => (
+                Some(catalog.resolve_function_id(*function, args.len())?),
+                args.as_slice(),
+            ),
+            _ => (None, &[][..]),
         };
 
         // If the name is unknown here, leave the error to the normal resolver.
-        if func.as_ref().is_some_and(&matches_function) {
+        if func.is_some_and(|func| matches_function(&func, args)) {
             found = true;
             return Ok(WalkControl::SkipChildren);
         }

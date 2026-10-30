@@ -529,7 +529,7 @@ impl<'a> CatalogContext<'a> {
 
         Ok(expr_contains_subquery(expr)
             || crate::translate::expr::expr_references_any_subquery(expr)
-            || expr_contains_function(expr, self, |func| {
+            || expr_contains_function(expr, self, |func, _| {
                 is_volatile_function(func, self.dialect.as_ref())
             })?)
     }
