@@ -7369,6 +7369,7 @@ dependencies = [
  "loom",
  "memory-stats",
  "miette",
+ "num-bigint 0.4.6",
  "num-traits",
  "pack1",
  "parking_lot",
