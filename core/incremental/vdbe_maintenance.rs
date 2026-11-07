@@ -574,3 +574,62 @@ fn operator_table_and_index(
         })?;
     Ok((table, index))
 }
+
+impl Connection {
+    /// The root pages of the btrees that the maintenance program of `view`
+    /// scans from the start, and of the indexes it seeks.
+    #[cfg(feature = "test_helper")]
+    pub fn materialized_view_maintenance_access(
+        self: &Arc<Self>,
+        view: &str,
+    ) -> Result<(Vec<i64>, Vec<i64>)> {
+        use crate::vdbe::insn::{Insn, RegisterOrLiteral};
+        let schema = self.schema.read();
+        let view_mutex = schema
+            .get_materialized_view(crate::namespace::NamespaceId::ROOT, view)
+            .expect("the view exists");
+        let (select, root_page, num_view_columns) = {
+            let view = view_mutex.lock();
+            (
+                view.select_stmt.clone(),
+                view.get_root_page(),
+                view.column_schema.flat_columns()?.len(),
+            )
+        };
+        let program = compile_maintenance_program(
+            view,
+            &select,
+            root_page,
+            num_view_columns,
+            MaintenanceInput::TransactionDelta,
+            &schema,
+            self,
+        )?;
+        let mut roots = std::collections::HashMap::new();
+        let (mut rewound, mut seeked) = (Vec::new(), Vec::new());
+        for insn in &program.prepared.insns {
+            match insn {
+                Insn::OpenRead {
+                    cursor_id,
+                    root_page,
+                    ..
+                }
+                | Insn::OpenWrite {
+                    cursor_id,
+                    root_page: RegisterOrLiteral::Literal(root_page),
+                    ..
+                } => {
+                    roots.insert(*cursor_id, *root_page);
+                }
+                Insn::Rewind { cursor_id, .. } => rewound.extend(roots.get(cursor_id)),
+                Insn::SeekGE {
+                    is_index: true,
+                    cursor_id,
+                    ..
+                } => seeked.extend(roots.get(cursor_id)),
+                _ => {}
+            }
+        }
+        Ok((rewound, seeked))
+    }
+}

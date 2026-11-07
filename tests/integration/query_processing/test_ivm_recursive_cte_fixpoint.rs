@@ -211,6 +211,77 @@ fn move_a_thousand_block_subtree_in_a_path_view_over_ten_thousand_blocks() {
     assert!(elapsed < std::time::Duration::from_secs(60));
 }
 
+fn root_page(conn: &Arc<Connection>, kind: &str, name_pattern: &str) -> i64 {
+    let found = rows(
+        conn,
+        &format!(
+            "SELECT rootpage FROM sqlite_schema WHERE type = '{kind}' AND name LIKE '{name_pattern}'"
+        ),
+    );
+    assert_eq!(found.len(), 1, "one {kind} named like {name_pattern}");
+    found[0][0].parse().unwrap()
+}
+
+#[test]
+fn a_join_seeks_the_indexes_of_its_base_tables() {
+    let conn = open("join-seeks-indexes.db");
+    conn.execute("CREATE TABLE a(id INTEGER PRIMARY KEY, k INTEGER, v TEXT)")
+        .unwrap();
+    conn.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, k INTEGER, w TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX a_k ON a(k)").unwrap();
+    conn.execute("CREATE INDEX b_k ON b(k)").unwrap();
+    conn.execute(
+        "CREATE MATERIALIZED VIEW ab AS \
+         SELECT a.id AS aid, b.id AS bid, a.v, b.w FROM a JOIN b ON a.k = b.k",
+    )
+    .unwrap();
+    let (rewound, seeked) = conn.materialized_view_maintenance_access("ab").unwrap();
+    for table in ["a", "b"] {
+        assert!(
+            !rewound.contains(&root_page(&conn, "table", table)),
+            "maintenance scans {table}"
+        );
+    }
+    for index in ["a_k", "b_k"] {
+        assert!(
+            seeked.contains(&root_page(&conn, "index", index)),
+            "maintenance does not seek {index}"
+        );
+    }
+}
+
+#[test]
+fn a_path_view_seeks_the_parent_index_and_its_cte_rows() {
+    let conn = open("path-view-seeks.db");
+    conn.execute("CREATE TABLE blocks(id INTEGER PRIMARY KEY, parent_id INTEGER, content TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX blocks_parent ON blocks(parent_id)")
+        .unwrap();
+    conn.execute(format!(
+        "CREATE MATERIALIZED VIEW block_with_path AS {PATHS}"
+    ))
+    .unwrap();
+    let (rewound, seeked) = conn
+        .materialized_view_maintenance_access("block_with_path")
+        .unwrap();
+    let cte_rows = root_page(
+        &conn,
+        "table",
+        "__turso_internal_dbsp_state_v%_block_with_path__n%",
+    );
+    for (name, root) in [
+        ("blocks", root_page(&conn, "table", "blocks")),
+        ("the CTE rows", cte_rows),
+    ] {
+        assert!(!rewound.contains(&root), "maintenance scans {name}");
+    }
+    assert!(
+        seeked.contains(&root_page(&conn, "index", "blocks_parent")),
+        "maintenance does not seek blocks_parent"
+    );
+}
+
 const MEASURED_INSERTS: usize = 200;
 
 struct XorShift(u64);
