@@ -443,6 +443,7 @@ impl ProgramBuilderFlags {
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
     const HAS_STATEMENT_CONFLICT: u16 = 1 << 5;
+    const MAINTAINS_VIEW: u16 = 1 << 6;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const READS_STORED_VALUES: u16 = 1 << 9;
@@ -644,6 +645,18 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_suppress_column_default(&mut self, v: bool) {
         self.set(Self::SUPPRESS_COLUMN_DEFAULT, v)
+    }
+
+    #[inline]
+    /// When set, the program maintains a materialized view. It reads the
+    /// indexes of its input views as stored: the maintenance order brought
+    /// those views up to date before it runs.
+    pub const fn maintains_view(self) -> bool {
+        self.get(Self::MAINTAINS_VIEW)
+    }
+    #[inline]
+    pub const fn set_maintains_view(&mut self, v: bool) {
+        self.set(Self::MAINTAINS_VIEW, v)
     }
 
     /// Whether expression translation must ignore selected expression indexes.
@@ -3007,6 +3020,7 @@ impl ProgramBuilder {
             checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),
             is_subprogram: self.flags.is_subprogram(),
+            maintains_view: self.flags.maintains_view(),
             has_materialized_views: self.has_materialized_views,
             resolve_type: self.resolve_type,
             prepare_context,

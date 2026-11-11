@@ -1582,6 +1582,33 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
     }
 }
 
+/// A statement that reads a materialized view this engine cannot maintain
+/// fails. The view is read as a table, so every read passes here.
+fn refuse_unmaintained_view_read(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    name: &str,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let Some(view) = resolver.with_schema(namespace.database_id, |schema| {
+        schema.get_materialized_view(namespace.id, name)
+    }) else {
+        return Ok(());
+    };
+    let (select, view_name) = {
+        let view = view.lock();
+        (view.select_stmt.clone(), view.name().to_string())
+    };
+    crate::incremental::vdbe_maintenance::refuse_unmaintained_view_read(
+        namespace,
+        &view_name,
+        &select,
+        resolver.with_schema(namespace.database_id, |schema| schema.schema_version),
+        resolver,
+        connection,
+    )
+}
+
 /// Finds the table that a name in a FROM clause refers to, and adds it to
 /// `table_references`.
 ///
@@ -1959,6 +1986,7 @@ fn add_schema_table(
             ast::Privilege::Select,
             || Object::Table(table.name.key()),
         )?;
+        refuse_unmaintained_view_read(resolver, namespace, table_name.as_str(), connection)?;
         match resolver.table_overlay(namespace, table.name.as_str()) {
             Some(overlay) => {
                 // The statement reads the overlay, and its cursor reads the

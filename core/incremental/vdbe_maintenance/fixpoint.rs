@@ -33,8 +33,9 @@ use crate::incremental::dag;
 use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, Index, IndexColumn, Schema};
 use crate::sync::Arc;
-use crate::translate::collate::CollationSeq;
+use crate::translate::collate::{column_collation, CollationSeq, TextCollation};
 use crate::translate::emitter::Resolver;
+use crate::translate::expr::do_comparison_affinity;
 use crate::turso_assert;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
@@ -310,13 +311,14 @@ impl RowsTable {
                 else {
                     unreachable!("RowsTable::open is called for a fixpoint");
                 };
-                let (column, _) = recursive_probe_column(plan.dag(), body_start..=step)
+                let column = recursive_probe_column(plan.dag(), body_start..=step)
                     .ok_or_else(|| {
                         LimboError::InternalError(format!(
                             "recursive CTE table {table_name} has {PROBE_KEY_COLUMN}, but the \
                              recursive arm's join compares no CTE column"
                         ))
-                    })?;
+                    })?
+                    .column;
                 Ok::<_, LimboError>((probe_index, column))
             })
             .transpose()?;
@@ -522,23 +524,38 @@ impl<'a> Body<'a> {
     }
 }
 
-/// The CTE column that a join of the recursive arm `nodes` compares for
-/// equality with a column of a base table, and that column's affinity: the
-/// affinity the comparison applies to the CTE column.
+/// The CTE column that a join of the recursive arm compares for equality
+/// with a column of a base table.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecursiveProbe {
+    pub(super) column: usize,
+    /// The affinity the comparison applies to the CTE column.
+    pub(super) affinity: Affinity,
+    /// The text collation of the comparison: the left column's, as for any
+    /// comparison of two columns.
+    pub(super) collation: TextCollation,
+}
+
+/// The [`RecursiveProbe`] of the recursive arm `nodes`, if it has one.
 pub(super) fn recursive_probe_column(
     dag: &dag::MaintenanceDag,
     nodes: std::ops::RangeInclusive<dag::NodeId>,
-) -> Option<(usize, Affinity)> {
+) -> Option<RecursiveProbe> {
     let base_column = |binding: TableInternalId, column: usize| {
         nodes.clone().find_map(|node| match &dag.nodes[node] {
             dag::OpNode::Scan {
                 table, logical_id, ..
-            } if *logical_id == binding => Some(table.columns()[column].affinity()),
+            } if *logical_id == binding => Some(table.columns()[column].clone()),
             _ => None,
         })
     };
     for node in nodes.clone() {
-        let dag::OpNode::RecursiveInput { logical_id, .. } = &dag.nodes[node] else {
+        let dag::OpNode::RecursiveInput {
+            table: cte,
+            logical_id,
+            ..
+        } = &dag.nodes[node]
+        else {
             continue;
         };
         for join in nodes.clone() {
@@ -552,7 +569,7 @@ pub(super) fn recursive_probe_column(
                 let ast::Expr::Binary(lhs, ast::Operator::Equals, rhs) = term else {
                     continue;
                 };
-                for (cte_side, other) in [(lhs, rhs), (rhs, lhs)] {
+                for (cte_side, other, cte_is_left) in [(lhs, rhs, true), (rhs, lhs, false)] {
                     let (
                         ast::Expr::Column { table, column, .. },
                         ast::Expr::Column {
@@ -567,8 +584,28 @@ pub(super) fn recursive_probe_column(
                     if *table != *logical_id {
                         continue;
                     }
-                    if let Some(affinity) = base_column(*other_table, *other_column) {
-                        return Some((*column, affinity));
+                    if let Some(base) = base_column(*other_table, *other_column) {
+                        let cte_column = &cte.columns()[*column];
+                        let affinity =
+                            match do_comparison_affinity(cte_column.affinity(), base.affinity()) {
+                                // Converting with the base column's own numeric affinity keeps
+                                // the probe key column of views that already seek.
+                                affinity if affinity.is_numeric() => base.affinity(),
+                                affinity => affinity,
+                            };
+                        let (left, right) = if cte_is_left {
+                            (cte_column, &base)
+                        } else {
+                            (&base, cte_column)
+                        };
+                        let collation = column_collation(left)
+                            .or_else(|| column_collation(right))
+                            .unwrap_or(TextCollation::Binary);
+                        return Some(RecursiveProbe {
+                            column: *column,
+                            affinity,
+                            collation,
+                        });
                     }
                 }
             }

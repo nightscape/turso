@@ -6,7 +6,8 @@ use turso_core::{
 };
 use turso_sqlite::SqliteDialect;
 
-struct CustomTypesDialect;
+/// SQLite with the custom types, which only dialects that require them have.
+pub struct CustomTypesDialect;
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for CustomTypesDialect {

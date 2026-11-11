@@ -36,9 +36,11 @@ use crate::schema::{BTreeTable, Index, Schema};
 use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
+use crate::translate::expr::WalkControl;
 use crate::translate::{build_program, new_program_builder};
+use crate::util::walk_select_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
-use crate::vdbe::{PreparedProgram, Program};
+use crate::vdbe::{PrepareContext, PreparedProgram, Program};
 use crate::{Connection, LimboError, QueryMode, Result, SymbolTable};
 
 mod stream;
@@ -110,13 +112,32 @@ struct MaintenanceProgramCacheKey {
 /// cookie and normal prepared-statement context generation.
 pub(crate) struct MaintenanceProgramCache {
     entries: crate::sync::RwLock<FxHashMap<MaintenanceProgramCacheKey, Arc<PreparedProgram>>>,
+    refusals: crate::sync::RwLock<RefusalCache>,
 }
+
+/// Each view's planning refusal per schema version, with the context it was planned in.
+type RefusalCache = FxHashMap<(String, u32), (PrepareContext, Option<String>)>;
 
 impl MaintenanceProgramCache {
     pub(crate) fn new() -> Self {
         Self {
             entries: crate::sync::RwLock::new(FxHashMap::default()),
+            refusals: crate::sync::RwLock::new(FxHashMap::default()),
         }
+    }
+
+    fn refusal(&self, key: &(String, u32), connection: &Connection) -> Option<Option<String>> {
+        self.refusals
+            .read()
+            .get(key)
+            .filter(|(context, _)| context.matches_connection(connection))
+            .map(|(_, refusal)| refusal.clone())
+    }
+
+    fn insert_refusal(&self, key: (String, u32), connection: &Connection, refusal: Option<String>) {
+        let mut refusals = self.refusals.write();
+        refusals.retain(|existing, _| existing.1 == key.1);
+        refusals.insert(key, (PrepareContext::from_connection(connection), refusal));
     }
 
     fn get(
@@ -224,6 +245,121 @@ impl Connection {
     }
 }
 
+/// Why this engine cannot maintain the view, when it cannot.
+///
+/// A database written by another engine can hold a view whose definition this
+/// engine refuses. The database still opens and writes to the view's inputs
+/// succeed: they leave the view's rows as they are, and every read of the view
+/// fails with this reason.
+pub(crate) fn maintenance_refusal(
+    view_name: &str,
+    select: &ast::Select,
+    schema: &Schema,
+    connection: &Arc<Connection>,
+) -> Result<Option<String>> {
+    let compiler = MaintenanceCompiler {
+        view_name,
+        schema,
+        connection,
+    };
+    cached_refusal(view_name, schema.schema_version, connection, || {
+        compiler.with_view_resolver(|namespace, name, resolver| {
+            plan_refusal(view_name, namespace, name, select, resolver, connection)
+        })
+    })
+}
+
+fn cached_refusal(
+    view_name: &str,
+    schema_version: u32,
+    connection: &Arc<Connection>,
+    refusal: impl FnOnce() -> Result<Option<String>>,
+) -> Result<Option<String>> {
+    let key = (view_name.to_string(), schema_version);
+    if let Some(refusal) = connection
+        .maintenance_program_cache
+        .refusal(&key, connection)
+    {
+        return Ok(refusal);
+    }
+    let refusal = refusal()?;
+    connection
+        .maintenance_program_cache
+        .insert_refusal(key, connection, refusal.clone());
+    Ok(refusal)
+}
+
+/// [`maintenance_refusal`] as the error of a statement that reads the view.
+pub(crate) fn refuse_unmaintained_view_read(
+    namespace: NamespaceRef,
+    name: &str,
+    select: &ast::Select,
+    schema_version: u32,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let view_name = crate::namespace::mangle_name(namespace.id, name);
+    match cached_refusal(&view_name, schema_version, connection, || {
+        plan_refusal(&view_name, namespace, name, select, resolver, connection)
+    })? {
+        Some(refusal) => Err(LimboError::ParseError(refusal)),
+        None => Ok(()),
+    }
+}
+
+fn plan_refusal(
+    view_name: &str,
+    namespace: NamespaceRef,
+    name: &str,
+    select: &ast::Select,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<Option<String>> {
+    match plan_in_view_scope(view_name, namespace, name, select, resolver, connection) {
+        Ok(_) => Ok(None),
+        // The function can be registered again at the next open. The view must
+        // be correct then, so writes to its inputs fail until that time.
+        Err(LimboError::ParseError(_)) if calls_missing_function(select, resolver)? => Ok(None),
+        Err(LimboError::ParseError(msg)) => Ok(Some(format!(
+            "materialized view '{view_name}' cannot be maintained: {msg}"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+fn calls_missing_function(select: &ast::Select, resolver: &Resolver) -> Result<bool> {
+    let mut missing = false;
+    walk_select_expressions(select, &mut |expr| {
+        let (name, arg_count) = match expr {
+            ast::Expr::FunctionCall { name, args, .. } => (name, args.len()),
+            ast::Expr::FunctionCallStar { name, .. } => (name, 0),
+            _ => return Ok(WalkControl::Continue),
+        };
+        missing |= matches!(
+            resolver.resolve_function(name.as_str(), arg_count),
+            Ok(None)
+        );
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(missing)
+}
+
+/// Re-planning for maintenance must resolve the view's unqualified table names
+/// the same way CREATE did: within the view's own database, never through a
+/// TEMP table that happens to share a source table's name (#9456).
+fn plan_in_view_scope(
+    view_name: &str,
+    namespace: NamespaceRef,
+    name: &str,
+    select: &ast::Select,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<MaintenancePlan> {
+    resolver.with_view_scope(namespace, name.to_string(), || {
+        plan_view(view_name, select, resolver, connection)
+    })
+}
+
 /// The compiler of the maintenance programs of one materialized view: the
 /// view, and the schema and the connection that the programs compile
 /// against.
@@ -236,21 +372,36 @@ struct MaintenanceCompiler<'a> {
 impl MaintenanceCompiler<'_> {
     /// Build the bound maintenance plan with a transient connection resolver.
     fn build_plan(&self, select: &ast::Select) -> Result<MaintenancePlan> {
+        self.with_view_resolver(|namespace, name, resolver| {
+            plan_in_view_scope(
+                self.view_name,
+                namespace,
+                name,
+                select,
+                resolver,
+                self.connection,
+            )
+        })
+    }
+
+    /// Calls `f` with the namespace and the name of the view, and with a
+    /// resolver for the names in its definition.
+    fn with_view_resolver<T>(
+        &self,
+        f: impl FnOnce(NamespaceRef, &str, &Resolver) -> Result<T>,
+    ) -> Result<T> {
         let syms = self.connection.syms.read();
         let qualifiers = self.connection.qualifiers(self.schema);
         let resolver = self.resolver(&qualifiers, &syms);
-        // Re-planning for maintenance must resolve the view's unqualified table
-        // names the same way CREATE did: within the view's own database, never
-        // through a TEMP table that happens to share a source table's name
-        // (#9456). Materialized views always live in main.
+        // Materialized views always live in main.
         let (namespace, name) = self.schema.demangle_name(self.view_name);
-        resolver.with_view_scope(
+        f(
             NamespaceRef {
                 database_id: crate::MAIN_DB_ID,
                 id: namespace,
             },
-            name.to_string(),
-            || plan_view(self.view_name, select, &resolver, self.connection),
+            name,
+            &resolver,
         )
     }
 
@@ -280,6 +431,7 @@ impl MaintenanceCompiler<'_> {
                 )
             },
         )?;
+        program.flags.set_maintains_view(true);
         program.prologue();
         self.emit_plan_to_sink(&mut program, plan, input, sink)?;
         program.epilogue(self.schema);
